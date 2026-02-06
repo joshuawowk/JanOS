@@ -1,12 +1,11 @@
 /**
  * Global Handshaker Attack Screen
  * 
- * Memory lifecycle:
- * - screen_global_handshaker_create(): Allocates GlobalHandshakerData, FuriStrings, FuriThread, View
- * - global_handshaker_cleanup(): Called by screen_pop, frees all allocated resources
+ * Captures handshakes from all visible networks (no select_networks).
+ * Command: start_handshake
  */
 
-#include "screen_attacks.h"
+#include "app.h"
 #include "uart_comm.h"
 #include "screen.h"
 #include <stdlib.h>
@@ -21,8 +20,7 @@ typedef struct {
     WiFiApp* app;
     volatile bool attack_finished;
     uint32_t handshake_count;
-    FuriString* last_handshake_ssid;
-    FuriString* log_buffer;
+    char last_ssid[33];
     FuriThread* thread;
 } GlobalHandshakerData;
 
@@ -31,25 +29,19 @@ typedef struct {
 } GlobalHandshakerModel;
 
 // ============================================================================
-// Cleanup - Frees all screen resources
+// Cleanup
 // ============================================================================
 
-static void global_handshaker_cleanup_internal(View* view, void* data) {
+void global_handshaker_screen_cleanup(View* view, void* data) {
     UNUSED(view);
     GlobalHandshakerData* d = (GlobalHandshakerData*)data;
     if(!d) return;
     
-    // Signal thread to stop and wait
     d->attack_finished = true;
     if(d->thread) {
         furi_thread_join(d->thread);
         furi_thread_free(d->thread);
     }
-    
-    // Free string resources
-    if(d->last_handshake_ssid) furi_string_free(d->last_handshake_ssid);
-    if(d->log_buffer) furi_string_free(d->log_buffer);
-    
     free(d);
 }
 
@@ -67,15 +59,15 @@ static void global_handshaker_draw(Canvas* canvas, void* model) {
     screen_draw_title(canvas, "Global Handshaker");
     
     canvas_set_font(canvas, FontSecondary);
-    screen_draw_centered_text(canvas, "Attack Running", 32);
+    screen_draw_centered_text(canvas, "Attack Running", 26);
     
-    char status[128];
-    snprintf(status, sizeof(status), "Total: %lu", data->handshake_count);
-    screen_draw_centered_text(canvas, status, 48);
+    char line[48];
+    snprintf(line, sizeof(line), "Total: %lu", data->handshake_count);
+    screen_draw_centered_text(canvas, line, 40);
     
-    if(furi_string_size(data->last_handshake_ssid) > 0) {
-        snprintf(status, sizeof(status), "Last: %s", furi_string_get_cstr(data->last_handshake_ssid));
-        screen_draw_centered_text(canvas, status, 58);
+    if(data->last_ssid[0]) {
+        snprintf(line, sizeof(line), "Last: %.20s", data->last_ssid);
+        screen_draw_centered_text(canvas, line, 54);
     }
 }
 
@@ -106,7 +98,7 @@ static bool global_handshaker_input(InputEvent* event, void* context) {
         screen_pop_to_main(data->app);
         return true;
     }
-
+    
     view_commit_model(view, false);
     return true;
 }
@@ -119,26 +111,31 @@ static int32_t global_handshaker_thread(void* context) {
     GlobalHandshakerData* data = (GlobalHandshakerData*)context;
     WiFiApp* app = data->app;
     
+    furi_delay_ms(200);
+    uart_clear_buffer(app);
+    
     // No select_networks - attack all networks
     uart_send_command(app, "start_handshake");
     
     // Monitor for handshakes
+    // Looking for: "Complete 4-way handshake saved for SSID: [SSID]"
     while(!data->attack_finished) {
-        const char* line = uart_read_line(app, 1000);
+        const char* line = uart_read_line(app, 500);
         if(line) {
-            furi_string_cat_str(data->log_buffer, line);
-            furi_string_cat_str(data->log_buffer, "\n");
-            
-            if(strstr(line, "Complete 4-way handshake saved for SSID:")) {
-                data->handshake_count++;
-                const char* ssid_start = strstr(line, "SSID: ");
-                if(ssid_start) {
-                    ssid_start += 6;
-                    const char* ssid_end = strstr(ssid_start, " (");
-                    if(ssid_end) {
-                        furi_string_set_strn(data->last_handshake_ssid, ssid_start, ssid_end - ssid_start);
-                    }
+            const char* marker = strstr(line, "Complete 4-way handshake saved for SSID:");
+            if(marker) {
+                marker += 41;
+                while(*marker == ' ') marker++;
+                
+                // Copy SSID until space or parenthesis
+                size_t i = 0;
+                while(*marker && *marker != '(' && i < 32) {
+                    data->last_ssid[i++] = *marker++;
                 }
+                while(i > 0 && data->last_ssid[i-1] == ' ') i--;
+                data->last_ssid[i] = '\0';
+                
+                data->handshake_count++;
             }
         }
         furi_delay_ms(100);
@@ -151,28 +148,22 @@ static int32_t global_handshaker_thread(void* context) {
 // Screen Creation
 // ============================================================================
 
-View* screen_global_handshaker_create(WiFiApp* app, void** out_data) {
-    // Allocate screen data
+View* global_handshaker_screen_create(WiFiApp* app, void** out_data) {
     GlobalHandshakerData* data = (GlobalHandshakerData*)malloc(sizeof(GlobalHandshakerData));
     if(!data) return NULL;
     
     data->app = app;
     data->attack_finished = false;
     data->handshake_count = 0;
-    data->last_handshake_ssid = furi_string_alloc();
-    data->log_buffer = furi_string_alloc();
+    memset(data->last_ssid, 0, sizeof(data->last_ssid));
     data->thread = NULL;
     
-    // Allocate view
     View* view = view_alloc();
     if(!view) {
-        furi_string_free(data->last_handshake_ssid);
-        furi_string_free(data->log_buffer);
         free(data);
         return NULL;
     }
     
-    // Setup view model
     view_allocate_model(view, ViewModelTypeLocking, sizeof(GlobalHandshakerModel));
     GlobalHandshakerModel* m = view_get_model(view);
     m->data = data;
@@ -182,9 +173,8 @@ View* screen_global_handshaker_create(WiFiApp* app, void** out_data) {
     view_set_input_callback(view, global_handshaker_input);
     view_set_context(view, view);
     
-    // Start attack thread
     data->thread = furi_thread_alloc();
-    furi_thread_set_name(data->thread, "GlobalHandshaker");
+    furi_thread_set_name(data->thread, "GHandshaker");
     furi_thread_set_stack_size(data->thread, 2048);
     furi_thread_set_callback(data->thread, global_handshaker_thread);
     furi_thread_set_context(data->thread, data);
@@ -192,8 +182,4 @@ View* screen_global_handshaker_create(WiFiApp* app, void** out_data) {
     
     if(out_data) *out_data = data;
     return view;
-}
-
-void global_handshaker_cleanup(View* view, void* data) {
-    global_handshaker_cleanup_internal(view, data);
 }
