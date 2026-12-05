@@ -57,6 +57,34 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "release_asset=${dst}" >> "$GITHUB_OUTPUT"
 
+      - name: Build single-file merged image
+        id: merge
+        run: |
+          set -e
+          . /opt/esp/idf/export.sh >/dev/null 2>&1 || true
+          cd ESP32C5/binaries-esp32c5
+          version="${{ steps.version.outputs.version }}"
+          merged="janos-${version}-merged.bin"
+          # One image flashable at offset 0x0 (ESP32-C5 layout: bootloader@0x2000,
+          # partition-table@0x8000, app ota_0@0x20000). Gaps are 0xFF padded.
+          python -m esptool --chip esp32c5 merge-bin --format raw \
+            --flash-mode keep --flash-freq keep --flash-size keep \
+            -o "$merged" \
+            0x2000 bootloader.bin \
+            0x8000 partition-table.bin \
+            0x20000 projectZero.bin
+          # Stable alias so downstream catalogs can pull the latest release by a fixed name.
+          cp "$merged" janos-merged.bin
+          sha256sum \
+            "$merged" \
+            janos-merged.bin \
+            bootloader.bin \
+            partition-table.bin \
+            projectZero.bin \
+            "projectZero-${version}.bin" \
+            > SHA256SUMS.txt
+          echo "merged=${merged}" >> "$GITHUB_OUTPUT"
+
       - name: Package JanOS zip
         id: bundle
         run: |
@@ -147,7 +175,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    # Run the release as long as the firmware built; a failed Flipper FAP build must not
+    # block publishing (FAP assets are already optional below).
+    if: ${{ always() && needs.firmware.result == 'success' && github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Download JanOS artifacts
         uses: actions/download-artifact@v6
@@ -287,6 +317,9 @@ jobs:
             release_artifacts/firmware/projectZero.bin
             "release_artifacts/firmware/projectZero-${FW_VERSION}.bin"
             "release_artifacts/firmware/projectZero-${FW_VERSION}.zip"
+            "release_artifacts/firmware/janos-${FW_VERSION}-merged.bin"
+            release_artifacts/firmware/janos-merged.bin
+            release_artifacts/firmware/SHA256SUMS.txt
           )
 
           shopt -s nullglob
