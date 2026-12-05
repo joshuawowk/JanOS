@@ -16,6 +16,9 @@ jobs:
   pages:
     name: Deploy Web Flasher (Pages)
     runs-on: ubuntu-24.04
+    # Pages deploy is optional: a repo without GitHub Pages enabled
+    # must not fail the build/release. Deploys normally once Pages is on.
+    continue-on-error: true
     concurrency:
       group: github-pages
       cancel-in-progress: true

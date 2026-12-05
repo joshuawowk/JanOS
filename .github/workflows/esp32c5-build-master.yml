@@ -364,6 +364,9 @@ jobs:
     needs: [release, firmware, fap]
     if: ${{ needs.release.result == 'success' }}
     runs-on: ubuntu-24.04
+    # Pages deploy is optional: a repo without GitHub Pages enabled
+    # must not fail the build/release. Deploys normally once Pages is on.
+    continue-on-error: true
     permissions:
       contents: read
       pages: write
